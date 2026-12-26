@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="robots" content="noindex,nofollow">
+<title>The Plant Diary</title>
+<style>
+html,body{margin:0;height:100%;background:#fcf6ee;color:#2f5b38;font-family:Georgia,'Times New Roman',serif}
+main{min-height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;padding:24px;box-sizing:border-box;text-align:center}
+#leaf{font-size:54px;line-height:1}
+h1{margin:0;font-size:26px;font-weight:600}
+p{margin:0;max-width:320px;font-size:15px;line-height:1.45;color:#5b6b5b;min-height:1.4em}
+button{font:600 16px system-ui,sans-serif;padding:12px 22px;border-radius:999px;border:0;background:#2f5b38;color:#fff;cursor:pointer}
+button.sec{background:transparent;color:#2f5b38;border:1px solid #2f5b38}
+#bar{width:220px;height:6px;border-radius:3px;background:#e4dccd;overflow:hidden}
+#bar i{display:block;height:100%;width:0;background:#2f5b38;transition:width .2s}
+[hidden]{display:none!important}
+#adm{display:flex;flex-direction:column;gap:10px;align-items:center}
+</style></head><body>
+<main>
+<div id="leaf">🌱</div>
+<h1>The Plant Diary</h1>
+<p id="msg"></p>
+<div id="bar" hidden><i></i></div>
+<button id="go" hidden>Sign in with Google</button>
+<button id="out" class="sec" hidden>Use a different account</button>
+<div id="adm" hidden>
+<input type="file" id="file" accept=".html,text/html">
+<button id="up">Upload this app version</button>
+</div>
+</main>
+<script type="module">
+import {initializeApp} from "https://www.gstatic.com/firebasejs/11.0.2/firebase-app.js";
+import {getAuth,GoogleAuthProvider,signInWithPopup,onAuthStateChanged,signOut} from "https://www.gstatic.com/firebasejs/11.0.2/firebase-auth.js";
+import {getFirestore,doc,getDoc,setDoc,Bytes} from "https://www.gstatic.com/firebasejs/11.0.2/firebase-firestore.js";
+
+const firebaseConfig = {
+  apiKey: "AIzaSyA6aSBFTL5Pq8Pb4VHvx_JJDTEh316jmf8",
+  authDomain: "plant-diary-6d64b.firebaseapp.com",
+  projectId: "plant-diary-6d64b",
+  storageBucket: "plant-diary-6d64b.firebasestorage.app",
+  messagingSenderId: "441658384692",
+  appId: "1:441658384692:web:24e2105790fad2218bc561"
+};
+const OWNER = "syrenajade@gmail.com";   // the only account that can upload app versions
+const CHUNK = 800000;                    // bytes per database document (limit is 1 MiB)
+
+const $ = id => document.getElementById(id);
+const say = t => { $('msg').textContent = t; };
+const show = (id, on) => { $(id).hidden = !on; };
+const prog = f => { show('bar', f != null); if (f != null) $('bar').firstChild.style.width = Math.round(f * 100) + '%'; };
+
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+
+// ---- small cache so the app opens fast and works offline after the first load ----
+const idb = () => new Promise((res, rej) => { const r = indexedDB.open('pd-shell', 1); r.onupgradeneeded = () => r.result.createObjectStore('f'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+const idbGet = async k => { try { const d = await idb(); return await new Promise(res => { const q = d.transaction('f').objectStore('f').get(k); q.onsuccess = () => res(q.result); q.onerror = () => res(null); }); } catch (e) { return null; } };
+const idbPut = async (k, v) => { try { const d = await idb(); await new Promise(res => { const t = d.transaction('f', 'readwrite'); t.objectStore('f').put(v, k); t.oncomplete = res; t.onerror = res; }); } catch (e) {} };
+
+const gz = async (u8, dir) => new Uint8Array(await new Response(new Blob([u8]).stream().pipeThrough(dir === 'z' ? new CompressionStream('gzip') : new DecompressionStream('gzip'))).arrayBuffer());
+
+function reset() { show('go', true); show('out', false); show('adm', false); prog(null); say('Sign in to open your diary.'); }
+
+$('go').onclick = async () => {
+  say('Opening Google sign-in…'); show('go', false);
+  try { await signInWithPopup(auth, new GoogleAuthProvider()); }
+  catch (e) { show('go', true); say(e && e.code === 'auth/popup-blocked' ? 'Your browser blocked the sign-in window. Allow pop-ups for this site and try again.' : 'Sign-in did not finish. Please try again.'); }
+};
+$('out').onclick = async () => { await signOut(auth); try { localStorage.removeItem('pd-ok'); } catch (e) {} reset(); };
+if (location.hash === '#signout') signOut(auth).then(() => { try { localStorage.removeItem('pd-ok'); } catch (e) {} history.replaceState(null, '', location.pathname); });
+
+async function deny(email) { show('go', false); show('adm', false); prog(null); say(email + ' is not approved for this diary yet.'); show('out', true); }
+
+async function check(user) {
+  const email = (user.email || '').toLowerCase();
+  if (!user.emailVerified) return deny(email);
+  if (email === OWNER) return true;
+  try {
+    const s = await getDoc(doc(db, 'allowed', email));
+    if (!s.exists()) return false;
+    try { localStorage.setItem('pd-ok', email); } catch (e) {}
+    return true;
+  } catch (e) {
+    // offline: allow only a device that was already approved and has the app saved
+    try { if (localStorage.getItem('pd-ok') === email && await idbGet('app')) return true; } catch (e2) {}
+    throw e;
+  }
+}
+
+async function loadApp() {
+  say('Opening your diary…'); prog(0.02);
+  let meta = null;
+  try { const m = await getDoc(doc(db, 'appfiles', 'meta')); if (m.exists()) meta = m.data(); else { say('The app has not been uploaded yet.'); prog(null); return; } }
+  catch (e) { const c = await idbGet('app'); if (!c) { say('Cannot reach the diary right now. Check your connection and try again.'); prog(null); return; } meta = { v: c.v, n: 0 }; }
+  let cached = await idbGet('app'), gzd;
+  if (cached && cached.v === meta.v) gzd = cached.buf;
+  else {
+    const parts = new Array(meta.n); let done = 0;
+    const get = async i => { const s = await getDoc(doc(db, 'appfiles', 'c' + i)); parts[i] = s.data().b.toUint8Array(); prog(0.05 + 0.85 * (++done / meta.n)); };
+    for (let i = 0; i < meta.n; i += 4) await Promise.all([i, i + 1, i + 2, i + 3].filter(k => k < meta.n).map(get));
+    let len = 0; parts.forEach(p => len += p.length);
+    gzd = new Uint8Array(len); let o = 0; parts.forEach(p => { gzd.set(p, o); o += p.length; });
+    await idbPut('app', { v: meta.v, buf: gzd });
+  }
+  say('Almost there…'); prog(0.95);
+  const html = new TextDecoder().decode(await gz(gzd, 'u'));
+  document.open(); document.write(html); document.close();
+}
+
+async function upload() {
+  const f = $('file').files[0]; if (!f) { say('Choose the app file first.'); return; }
+  show('up', false); say('Preparing…'); prog(0.01);
+  const data = await gz(new Uint8Array(await f.arrayBuffer()), 'z');
+  const n = Math.ceil(data.length / CHUNK);
+  for (let i = 0; i < n; i++) {
+    say('Uploading part ' + (i + 1) + ' of ' + n + '…'); prog((i + 1) / (n + 1));
+    await setDoc(doc(db, 'appfiles', 'c' + i), { b: Bytes.fromUint8Array(data.slice(i * CHUNK, (i + 1) * CHUNK)) });
+  }
+  await setDoc(doc(db, 'appfiles', 'meta'), { v: Date.now(), n, size: f.size, name: f.name });
+  prog(1); say('Done. ' + n + ' parts uploaded. Open this page without #admin to use the diary.'); show('up', true);
+}
+$('up').onclick = () => upload().catch(e => { show('up', true); prog(null); say('Upload failed: ' + (e && e.code || e && e.message || e)); });
+
+onAuthStateChanged(auth, async user => {
+  if (!user) { reset(); return; }
+  show('go', false); say('Checking your account…');
+  try {
+    const ok = await check(user);
+    if (ok === false) return deny((user.email || '').toLowerCase());
+    if (ok === undefined) return;
+    if (location.hash === '#admin' && (user.email || '').toLowerCase() === OWNER) { show('adm', true); show('out', true); say('Upload a new version of the app.'); return; }
+    await loadApp();
+  } catch (e) { say('Could not check your account. Check your connection and try again.'); show('out', true); }
+});
+</script>
+</body></html>
